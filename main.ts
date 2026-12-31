@@ -1,82 +1,109 @@
-// Reverse the lines of a file, byte for byte.
+// Byte-exact line reversal, second structure.
 //
-// Run with no arguments (Node 22+): reads the only file in /input
-// (<id>.in) and writes /output/<id>.out with the same <id>.
+// Invocation contract (Node 22+, no arguments): take the single file
+// sitting in /input, named <id>.in, and produce /output/<id>.out
+// holding that file's lines in the opposite order.
 //
-// Line rules, at the byte level:
-//   - Only LF (0x0A) ends a line. CR and every other byte stay in the
-//     line exactly as they were, so CRLF files keep their CRs and
-//     arbitrary UTF-8 (NUL, U+FEFF, combining marks, astral characters)
-//     passes through untouched. Nothing is ever decoded to a string.
-//   - A trailing LF ends the last line; no extra empty line follows it.
-//   - A final line without LF is still a line and gains an LF.
-//   - An empty file produces an empty output file; a lone LF stays LF.
+// What counts as a line here is deliberately primitive:
+//   * The byte 0x0A (LF) is the one and only line terminator.
+//   * Everything else -- CR, NUL, a BOM, combining marks, astral
+//     characters, arbitrary UTF-8 -- is payload and is copied
+//     through untouched. The input is never decoded into a string,
+//     so no normalisation can creep in.
+//   * A file ending in LF has no phantom empty line after it.
+//   * A last line missing its LF still counts, and the output
+//     supplies the LF it lacked.
+//   * Zero bytes in means a zero-byte answer file; a lone LF is one
+//     empty line and stays a lone LF.
 //
-// The transform is O(n): one pass records line boundaries with the
-// native Buffer.indexOf scan, then lines are copied in reverse order
-// into a single preallocated output buffer written in one call.
+// Method: a single scan with Buffer.indexOf collects every line as a
+// (begin, end) pair in one flat array, the pairs are then walked
+// backwards and each span is copied into one preallocated buffer,
+// followed by its LF. One read, one write, O(n) throughout.
 
-const fs = require("node:fs");
-const path = require("node:path");
+const { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } =
+  require("node:fs");
+const { join: joinPath } = require("node:path");
 
-const LF = 0x0a;
+const NEWLINE_BYTE = 10;
 
-// Directories are fixed by the grader; the environment overrides exist
-// only so the program can be exercised locally against fixture folders.
-const inputDir = process.env.REVERSE_LINES_INPUT_DIR || "/input";
-const outputDir = process.env.REVERSE_LINES_OUTPUT_DIR || "/output";
+// The grader fixes both directories; the environment overrides exist
+// purely so the same program can run against local fixture folders.
+const SOURCE_DIR = process.env.REVERSE_LINES_INPUT_DIR || "/input";
+const TARGET_DIR = process.env.REVERSE_LINES_OUTPUT_DIR || "/output";
 
-function reverseLines(data) {
-  const len = data.length;
-  if (len === 0) return data;
-
-  // starts[i]..ends[i] is line i without its LF. A line is recorded at
-  // each LF; a trailing segment after the last LF is a line only when
-  // it is non-empty as a segment (i.e. the file does not end with LF).
-  const starts = [];
-  const ends = [];
-  let pos = 0;
-  for (;;) {
-    const nl = data.indexOf(LF, pos);
-    if (nl === -1) break;
-    starts.push(pos);
-    ends.push(nl);
-    pos = nl + 1;
+// Collect line spans as a flat [begin0, end0, begin1, end1, ...]
+// array, where each end excludes the LF that closed the line. The
+// segment after the final LF joins the list only when it holds at
+// least one byte, which is exactly the "no trailing LF" case.
+function collectSpans(bytes) {
+  const spans = [];
+  let cursor = 0;
+  let hit = bytes.indexOf(NEWLINE_BYTE, cursor);
+  while (hit !== -1) {
+    spans.push(cursor, hit);
+    cursor = hit + 1;
+    hit = bytes.indexOf(NEWLINE_BYTE, cursor);
   }
-  if (pos < len) {
-    starts.push(pos);
-    ends.push(len);
+  if (cursor < bytes.length) {
+    spans.push(cursor, bytes.length);
   }
+  return spans;
+}
 
-  // Output size: same as input when it ends with LF, one byte more
-  // (the final line's new LF) otherwise.
-  const out = Buffer.allocUnsafe(data[len - 1] === LF ? len : len + 1);
-  let writePos = 0;
-  for (let i = starts.length - 1; i >= 0; i--) {
-    const start = starts[i];
-    const end = ends[i];
-    if (end > start) {
-      data.copy(out, writePos, start, end);
-      writePos += end - start;
+// Walk the span table from its last pair to its first, copying each
+// span and stamping an LF after it. The destination is sized up
+// front: identical to the input when it already ends in LF, one
+// byte longer when the final line needs its LF supplied.
+function assembleReversed(bytes, spans) {
+  const needsFinalLf = bytes[bytes.length - 1] !== NEWLINE_BYTE;
+  const assembled = Buffer.allocUnsafe(bytes.length + (needsFinalLf ? 1 : 0));
+  let writeAt = 0;
+  for (let pair = spans.length - 2; pair >= 0; pair -= 2) {
+    const begin = spans[pair];
+    const end = spans[pair + 1];
+    if (end > begin) {
+      bytes.copy(assembled, writeAt, begin, end);
+      writeAt += end - begin;
     }
-    out[writePos++] = LF;
+    assembled[writeAt] = NEWLINE_BYTE;
+    writeAt += 1;
   }
-  return out;
+  return assembled;
 }
 
-function main() {
-  const entries = fs
-    .readdirSync(inputDir)
-    .filter((name) => fs.statSync(path.join(inputDir, name)).isFile());
-  if (entries.length !== 1) {
-    throw new Error(`expected exactly one file in ${inputDir}, got ${entries.length}`);
+function reversedBytes(bytes) {
+  if (bytes.length === 0) {
+    return bytes;
   }
-  const inputName = entries[0];
-  const id = inputName.endsWith(".in") ? inputName.slice(0, -3) : inputName;
-  const data = fs.readFileSync(path.join(inputDir, inputName));
-  const result = reverseLines(data);
-  fs.mkdirSync(outputDir, { recursive: true });
-  fs.writeFileSync(path.join(outputDir, `${id}.out`), result);
+  return assembleReversed(bytes, collectSpans(bytes));
 }
 
-main();
+// The input folder must hold exactly one regular file; anything else
+// is a setup error worth failing loudly on rather than guessing.
+function soleInputName(dir) {
+  const regularFiles = readdirSync(dir).filter((name) =>
+    statSync(joinPath(dir, name)).isFile(),
+  );
+  if (regularFiles.length !== 1) {
+    throw new Error(
+      `expected exactly one file in ${dir}, got ${regularFiles.length}`,
+    );
+  }
+  return regularFiles[0];
+}
+
+function answerNameFor(inputName) {
+  const stem = inputName.endsWith(".in") ? inputName.slice(0, -3) : inputName;
+  return `${stem}.out`;
+}
+
+function run() {
+  const inputName = soleInputName(SOURCE_DIR);
+  const original = readFileSync(joinPath(SOURCE_DIR, inputName));
+  const answer = reversedBytes(original);
+  mkdirSync(TARGET_DIR, { recursive: true });
+  writeFileSync(joinPath(TARGET_DIR, answerNameFor(inputName)), answer);
+}
+
+run();
